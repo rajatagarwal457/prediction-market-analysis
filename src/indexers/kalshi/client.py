@@ -1,3 +1,5 @@
+import threading
+import time
 from collections.abc import Generator
 from typing import Optional
 
@@ -7,6 +9,10 @@ from src.common.client import retry_request
 from src.indexers.kalshi.models import Market, Trade
 
 KALSHI_API_HOST = "https://api.elections.kalshi.com/trade-api/v2"
+MAX_RPS = 19
+
+_rate_lock = threading.Lock()
+_last_request_time = 0.0
 
 
 class KalshiClient:
@@ -25,7 +31,15 @@ class KalshiClient:
 
     @retry_request()
     def _get(self, path: str, params: Optional[dict] = None) -> dict:
-        """Make a GET request with retry/backoff."""
+        """Make a GET request with retry/backoff and global rate limiting."""
+        global _last_request_time
+        with _rate_lock:
+            now = time.monotonic()
+            min_interval = 1.0 / MAX_RPS
+            wait = min_interval - (now - _last_request_time)
+            if wait > 0:
+                time.sleep(wait)
+            _last_request_time = time.monotonic()
         response = self.client.get(path, params=params)
         response.raise_for_status()
         return response.json()
@@ -101,6 +115,7 @@ class KalshiClient:
         cursor: Optional[str] = None,
         min_close_ts: Optional[int] = None,
         max_close_ts: Optional[int] = None,
+        max_created_ts: Optional[int] = None,
     ) -> Generator[tuple[list[Market], Optional[str]], None, None]:
         while True:
             params = {"limit": limit}
@@ -110,6 +125,8 @@ class KalshiClient:
                 params["min_close_ts"] = min_close_ts
             if max_close_ts is not None:
                 params["max_close_ts"] = max_close_ts
+            if max_created_ts is not None:
+                params["max_created_ts"] = max_created_ts
 
             data = self._get("/markets", params=params)
 

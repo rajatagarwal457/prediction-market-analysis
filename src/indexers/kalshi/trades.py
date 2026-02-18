@@ -25,7 +25,7 @@ class KalshiTradesIndexer(Indexer):
         self,
         min_ts: Optional[int] = None,
         max_ts: Optional[int] = None,
-        max_workers: int = 10,
+        max_workers: int = 19,
     ):
         super().__init__(
             name="kalshi_trades",
@@ -40,18 +40,15 @@ class KalshiTradesIndexer(Indexer):
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         CURSOR_FILE.parent.mkdir(parents=True, exist_ok=True)
 
-        # Load existing trade IDs for deduplication
-        existing_trade_ids: set[str] = set()
+        # Load tickers already processed (for resume, not per-trade dedup)
         existing_tickers: set[str] = set()
         parquet_files = list(DATA_DIR.glob("trades_*.parquet"))
         if parquet_files:
-            print("Loading existing trades for deduplication...")
+            print("Loading processed tickers for resume...")
             try:
-                result = duckdb.sql(f"SELECT DISTINCT trade_id, ticker FROM '{DATA_DIR}/trades_*.parquet'").fetchall()
-                for trade_id, ticker in result:
-                    existing_trade_ids.add(trade_id)
-                    existing_tickers.add(ticker)
-                print(f"Found {len(existing_trade_ids)} existing trades")
+                result = duckdb.sql(f"SELECT DISTINCT ticker FROM '{DATA_DIR}/trades_*.parquet'").fetchall()
+                existing_tickers = {row[0] for row in result}
+                print(f"Found {len(existing_tickers)} already processed tickers")
             except Exception:
                 pass
 
@@ -114,36 +111,37 @@ class KalshiTradesIndexer(Indexer):
                 if not trades:
                     return []
                 fetched_at = datetime.utcnow()
-                return [
-                    {**asdict(t), "_fetched_at": fetched_at} for t in trades if t.trade_id not in existing_trade_ids
-                ]
+                return [{**asdict(t), "_fetched_at": fetched_at} for t in trades]
             finally:
                 client.close()
 
-        # Concurrent fetching
+        # Concurrent fetching in small batches to avoid OOM
+        SUBMIT_BATCH = 100
         pbar = tqdm(total=len(tickers_to_process), desc="Fetching trades")
         with ThreadPoolExecutor(max_workers=self._max_workers) as executor:
-            futures = {executor.submit(fetch_ticker_trades, ticker): ticker for ticker in tickers_to_process}
+            for batch_start in range(0, len(tickers_to_process), SUBMIT_BATCH):
+                batch = tickers_to_process[batch_start : batch_start + SUBMIT_BATCH]
+                futures = {executor.submit(fetch_ticker_trades, ticker): ticker for ticker in batch}
 
-            for future in as_completed(futures):
-                ticker = futures[future]
-                try:
-                    trades_data = future.result()
-                    if trades_data:
-                        all_trades.extend(trades_data)
+                for future in as_completed(futures):
+                    ticker = futures[future]
+                    try:
+                        trades_data = future.result()
+                        if trades_data:
+                            all_trades.extend(trades_data)
 
-                    pbar.update(1)
-                    pbar.set_postfix(buffer=len(all_trades), saved=total_trades_saved, last=ticker[-20:])
+                        pbar.update(1)
+                        pbar.set_postfix(buffer=len(all_trades), saved=total_trades_saved, last=ticker[-20:])
 
-                    # Save in batches
-                    while len(all_trades) >= BATCH_SIZE:
-                        saved = save_batch(all_trades[:BATCH_SIZE])
-                        total_trades_saved += saved
-                        all_trades = all_trades[BATCH_SIZE:]
+                        # Save in batches
+                        while len(all_trades) >= BATCH_SIZE:
+                            saved = save_batch(all_trades[:BATCH_SIZE])
+                            total_trades_saved += saved
+                            all_trades = all_trades[BATCH_SIZE:]
 
-                except Exception as e:
-                    pbar.update(1)
-                    tqdm.write(f"Error fetching {ticker}: {e}")
+                    except Exception as e:
+                        pbar.update(1)
+                        tqdm.write(f"Error fetching {ticker}: {e}")
 
         pbar.close()
 

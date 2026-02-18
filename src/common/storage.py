@@ -13,7 +13,6 @@ class ParquetStorage:
     def __init__(self, data_dir: Union[Path, str] = "data"):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self._existing_tickers: set[str] | None = None
 
     def _get_market_chunks(self) -> list[Path]:
         """Get all market chunk files sorted by start index."""
@@ -24,32 +23,31 @@ class ParquetStorage:
     def _chunk_path(self, start: int, end: int) -> Path:
         return self.data_dir / f"markets_{start}_{end}.parquet"
 
-    def _load_existing_tickers(self) -> set[str]:
-        """Load all existing tickers for deduplication."""
-        if self._existing_tickers is not None:
-            return self._existing_tickers
-        self._existing_tickers = set()
+    def _load_last_chunk_tickers(self) -> set[str]:
+        """Load tickers from the last chunk only for partial-write dedup."""
         chunks = self._get_market_chunks()
         if chunks:
-            result = duckdb.sql(f"SELECT DISTINCT ticker FROM '{self.data_dir}/markets_*.parquet'").fetchall()
-            self._existing_tickers = {row[0] for row in result}
-        return self._existing_tickers
+            result = duckdb.sql(f"SELECT DISTINCT ticker FROM '{chunks[-1]}'").fetchall()
+            return {row[0] for row in result}
+        return set()
 
     def append_markets(self, markets: list) -> int:
         fetched_at = datetime.utcnow()
-        existing = self._load_existing_tickers()
 
-        # Filter out duplicates
+        # Only dedup against last chunk (handles partial writes on resume).
+        # Cursor pagination prevents re-fetching, so full dedup is unnecessary.
+        last_chunk_tickers = self._load_last_chunk_tickers()
+
         records = []
         for market in markets:
-            if market.ticker not in existing:
+            if market.ticker not in last_chunk_tickers:
                 record = asdict(market)
                 record["_fetched_at"] = fetched_at
                 records.append(record)
-                existing.add(market.ticker)
 
         if not records:
-            return len(existing)
+            chunks = self._get_market_chunks()
+            return int(chunks[-1].stem.split("_")[1]) + self.CHUNK_SIZE if chunks else 0
 
         new_df = pd.DataFrame(records)
         chunks = self._get_market_chunks()
@@ -57,7 +55,7 @@ class ParquetStorage:
         if not chunks:
             chunk_path = self._chunk_path(0, self.CHUNK_SIZE)
             new_df.to_parquet(chunk_path)
-            return len(existing)
+            return len(records)
 
         last_chunk = chunks[-1]
         last_df = pd.read_parquet(last_chunk)
@@ -74,4 +72,4 @@ class ParquetStorage:
             new_chunk_path = self._chunk_path(new_start, new_start + self.CHUNK_SIZE)
             remaining.to_parquet(new_chunk_path)
 
-        return len(existing)
+        return len(records)
